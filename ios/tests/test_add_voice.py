@@ -221,6 +221,10 @@ class AddVoiceTest(unittest.TestCase):
             manifest = json.loads(z.read(APPEX + "VoiceData/voices.json"))
         self.assertEqual([v["id"] for v in manifest["voices"]], ["en_us_salli24_a11y"])
 
+    def test_arabic_language_code_is_the_one_ios_uses(self) -> None:
+        self.assertEqual(add_voice.ios_language("arb"), "ar-001")
+        self.assertEqual(add_voice.ios_language("en-US"), "en-US")
+
     def test_refuses_duplicate_voice(self) -> None:
         ipa = make_ipa(self.root / "ci.ipa", self._both_neural_build())
         with self.assertRaisesRegex(add_voice.AddVoiceError, "more than once"):

@@ -63,12 +63,21 @@ class VoiceEntry:
         }
 
 
+# Language codes in the bundle that iOS does not file under the right language. Polly uses "arb"
+# (Modern Standard Arabic); Apple's own Arabic voices use "ar-001".
+IOS_LANGUAGE = {"arb": "ar-001"}
+
+
+def ios_language(code: str) -> str:
+    return IOS_LANGUAGE.get(code, code)
+
+
 def voice_entry(bundle: Path, voice_id: str) -> VoiceEntry:
-    """Same fields and defaults as host/src/server/catalog.cpp."""
+    """Same fields and defaults as host/src/server/catalog.cpp, with the language as iOS expects it."""
     v = voice_files.find_voice(bundle, voice_id)
     if v.engine == "neural":
         meta = json.loads((bundle / voice_files.NEURAL / "ivonatts" / f"{voice_id}.json").read_text(encoding="utf-8"))
-        return VoiceEntry(v.id, v.name, v.language, "neural", meta.get("gender", "Female"),
+        return VoiceEntry(v.id, v.name, ios_language(v.language), "neural", meta.get("gender", "Female"),
                           int(meta.get("sample_rate", 24000)))
     gender = "Female"
     for f in sorted((bundle / voice_files.IVONA_VOICES / voice_id).glob("*.json")):
@@ -76,7 +85,7 @@ def voice_entry(bundle: Path, voice_id: str) -> VoiceEntry:
         if g:
             gender = g
             break
-    return VoiceEntry(v.id, v.name, v.language, "ivona", gender, 22050)
+    return VoiceEntry(v.id, v.name, ios_language(v.language), "ivona", gender, 22050)
 
 
 def sha256(path: Path) -> str:
