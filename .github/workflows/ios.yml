@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       voice:
-        description: Voice id the engine inputs were made for (release asset pollytts-engine-VOICE.zip)
+        description: Build name, a voice id or a group such as neural-all (release asset pollytts-engine-NAME.zip)
         required: true
       release_tag:
         description: Release that holds the engine inputs zip

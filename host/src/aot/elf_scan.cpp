@@ -1,5 +1,6 @@
 #include "elf_scan.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace aotgen {
@@ -89,7 +90,222 @@ void add_relocs(const Reader& r, uint32_t off, uint32_t size, uint32_t sym_off, 
     }
 }
 
+int32_t prel31(uint32_t w) {
+    w &= 0x7FFFFFFF;
+    return static_cast<int32_t>((w & 0x40000000) ? (w | 0x80000000) : w);
+}
+
+// Reads the LSDA of one function (GCC's except_table format) and returns its landing pads as
+// virtual addresses, or nothing when the data does not parse as such a table with every call site
+// and landing pad inside [fn, fn_end).
+struct LsdaReader {
+    const Reader& r;
+    const ElfScan& e;
+    uint64_t p;    // file offset
+    uint64_t end;  // file offset limit
+    bool ok = true;
+
+    uint8_t byte() {
+        if (p >= end || !r.ok(p, 1)) {
+            ok = false;
+            return 0;
+        }
+        return r.d[p++];
+    }
+    uint32_t uleb() {
+        uint32_t v = 0;
+        for (int shift = 0; ok; shift += 7) {
+            const uint8_t b = byte();
+            if (shift < 32) v |= static_cast<uint32_t>(b & 0x7F) << shift;
+            if (!(b & 0x80)) break;
+            if (shift > 28) ok = false;
+        }
+        return v;
+    }
+    uint32_t fixed(unsigned n) {
+        uint32_t v = 0;
+        for (unsigned i = 0; i < n; ++i) v |= static_cast<uint32_t>(byte()) << (8 * i);
+        return v;
+    }
+    // DW_EH_PE_* value: absptr, uleb128, udata2/4, sleb128, sdata2/4; optionally pc-relative.
+    uint32_t encoded(uint8_t enc) {
+        const auto here = e.offset_to_vaddr(static_cast<uint32_t>(p));
+        uint32_t v = 0;
+        switch (enc & 0x0F) {
+        case 0x00: case 0x03: case 0x0B: v = fixed(4); break;
+        case 0x01: v = uleb(); break;
+        case 0x02: v = fixed(2); break;
+        case 0x0A: v = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(fixed(2)))); break;
+        case 0x09: {
+            uint32_t r0 = 0;
+            int shift = 0;
+            uint8_t b = 0;
+            do {
+                b = byte();
+                if (shift < 32) r0 |= static_cast<uint32_t>(b & 0x7F) << shift;
+                shift += 7;
+            } while ((b & 0x80) && ok && shift < 35);
+            if (shift < 32 && (b & 0x40)) r0 |= ~0u << shift;
+            v = r0;
+            break;
+        }
+        default: ok = false; return 0;
+        }
+        switch (enc & 0x70) {
+        case 0x00: break;
+        case 0x10:
+            if (!here) ok = false;
+            else v += *here;
+            break;
+        default: ok = false;
+        }
+        if (enc & 0x80) ok = false;  // indirect: not used for call sites or LPStart
+        return v;
+    }
+};
+
+std::optional<std::vector<uint32_t>> parse_gcc_lsda(const Reader& r, const ElfScan& e, uint32_t lsda,
+                                                     uint32_t fn, uint32_t fn_end) {
+    constexpr uint32_t kMaxTable = 1u << 20;
+    LsdaReader in{r, e, lsda, r.d.size()};
+    uint32_t lp_start = fn;
+    const uint8_t lp_enc = in.byte();
+    if (lp_enc != 0xFF) lp_start = in.encoded(lp_enc);
+    if (in.byte() != 0xFF) in.uleb();  // type table offset
+    const uint8_t cs_enc = in.byte();
+    const uint32_t cs_len = in.uleb();
+    if (!in.ok || cs_len > kMaxTable) return std::nullopt;
+    const uint64_t cs_end = in.p + cs_len;
+    std::vector<uint32_t> pads;
+    while (in.ok && in.p < cs_end) {
+        const uint32_t start = in.encoded(cs_enc), len = in.encoded(cs_enc), lp = in.encoded(cs_enc);
+        in.uleb();  // action
+        if (!in.ok) return std::nullopt;
+        if (uint64_t(fn) + start + len > fn_end) return std::nullopt;
+        if (!lp) continue;
+        const uint32_t pad = (lp_start & ~1u) + lp;
+        if (pad < fn || pad >= fn_end) return std::nullopt;
+        pads.push_back(pad);
+    }
+    if (!in.ok || in.p != cs_end) return std::nullopt;
+    return pads;
+}
+
+// .ARM.exidx entries that point to an .ARM.extab entry of the generic model (word 0 a prel31 to
+// the personality routine, then unwind opcodes, then the language-specific data).
+void add_exception_handling(const Reader& r, uint32_t off, uint32_t vaddr, uint32_t size, ElfScan& e) {
+    struct Entry {
+        uint32_t fn, word1_vaddr, word1;
+    };
+    std::vector<Entry> entries;
+    for (uint32_t k = 0; k + 8 <= size && r.ok(off + k, 8); k += 8) {
+        entries.push_back({(vaddr + k + static_cast<uint32_t>(prel31(r.u32(off + k)))) & ~1u, vaddr + k + 4,
+                           r.u32(off + k + 4)});
+    }
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.fn < b.fn; });
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const Entry& en = entries[i];
+        if (en.word1 == 1 || (en.word1 & 0x80000000)) continue;  // EXIDX_CANTUNWIND, inline compact
+        const uint32_t tab = en.word1_vaddr + static_cast<uint32_t>(prel31(en.word1));
+        const auto to = e.vaddr_to_offset(tab);
+        if (!to || !r.ok(*to, 8)) continue;
+        const uint32_t h = r.u32(*to);
+        // Compact model (__aeabi_unwind_cpp_pr0/1/2): GCC writes no descriptors for pr1/pr2, so
+        // there are no landing pads to find here.
+        if (h & 0x80000000) continue;
+        const uint32_t pr = tab + static_cast<uint32_t>(prel31(h));
+        const auto pro = e.vaddr_to_offset(pr & ~1u);
+        if (!pro || !e.in_exec(*pro)) continue;
+        e.personalities[*pro] = pr & 1;
+        // _Unwind_GetLanguageSpecificData: skip the personality word and the unwind opcode words.
+        const uint32_t extra = r.u32(*to + 4) >> 24;
+        const uint32_t lsda = *to + 8 + 4 * extra;
+        uint32_t fn_end = UINT32_MAX;
+        for (size_t j = i + 1; j < entries.size(); ++j) {
+            if (entries[j].fn != en.fn) {
+                fn_end = entries[j].fn;
+                break;
+            }
+        }
+        const auto fo = e.vaddr_to_offset(en.fn);
+        if (!fo || !e.in_exec(*fo)) continue;
+        if (fn_end == UINT32_MAX) {
+            for (const auto& l : e.loads) {
+                if (en.fn >= l.vaddr && en.fn - l.vaddr < l.filesz) fn_end = l.vaddr + l.filesz;
+            }
+        }
+        const auto pads = parse_gcc_lsda(r, e, lsda, en.fn, fn_end);
+        if (!pads || pads->empty()) continue;
+        auto& ef = e.eh_functions[*fo];
+        ef.end = *fo + (fn_end - en.fn);
+        for (uint32_t pad : *pads) {
+            if (const auto po = e.vaddr_to_offset(pad); po && e.in_exec(*po)) ef.pads.push_back(*po);
+        }
+    }
+}
+
+// "cmp rM, #imm" (16-bit or cmp.w) within the 16 bytes before at.
+std::optional<uint32_t> thumb_cmp_bound(const Reader& r, uint32_t at, uint32_t rm) {
+    for (uint32_t back = 2; back <= 16 && back <= at; back += 2) {
+        const uint16_t h = r.u16(at - back), h2 = r.u16(at - back + 2);
+        if (rm < 8 && (h & 0xFF00u) == (0x2800u | (rm << 8))) return h & 0xFFu;
+        if (h == static_cast<uint16_t>(0xF1B0 | rm) && (h2 & 0x8F00) == 0x0F00 && !(h & 0x0400) && (h2 & 0x7000) == 0) {
+            return h2 & 0xFF;
+        }
+    }
+    return std::nullopt;
+}
+
+// GCC's position-independent Thumb-2 tables (words holding offsets from the table start, with the
+// Thumb bit), ending at the 16-bit "bx rT" at insn_offset:
+//   cmp rI, #N ; b(hi) ... ; adr rT, table ; ldr.w rO, [rT, rI, lsl #2] ; add rT, rO ; bx rT
+std::vector<std::pair<uint32_t, bool>> thumb_pic_table_targets(const Reader& r, const ElfScan& elf, uint32_t at) {
+    std::vector<std::pair<uint32_t, bool>> out;
+    constexpr uint32_t kMaxEntries = 4096;
+    const uint32_t rt = (r.u16(at) >> 3) & 0xF;
+    if (at < 8) return out;
+    // add rT, rO (ADD register T2, rdn == rT)
+    const uint32_t add = r.u16(at - 2);
+    if ((add & 0xFF00) != 0x4400 || ((add & 7) | ((add >> 4) & 8)) != rt) return out;
+    const uint32_t ro = (add >> 3) & 0xF;
+    // ldr.w rO, [rT, rI, lsl #2]
+    const uint32_t l1 = r.u16(at - 6), l2 = r.u16(at - 4);
+    if (l1 != (0xF850 | rt) || (l2 >> 12) != ro || (l2 & 0x0FC0) != 0 || ((l2 >> 4) & 3) != 2) return out;
+    const uint32_t ri = l2 & 0xF;
+    // adr rT, #imm (16-bit) or adr.w / addw rT, pc, #imm
+    std::optional<uint32_t> base;
+    uint32_t adr_at = 0;
+    const uint32_t a = r.u16(at - 8);
+    if ((a & 0xF800) == 0xA000 && ((a >> 8) & 7) == rt) {
+        adr_at = at - 8;
+        base = ((adr_at + 4) & ~3u) + (a & 0xFF) * 4;
+    } else if (at >= 10) {
+        const uint32_t b1 = r.u16(at - 10), b2 = r.u16(at - 8);
+        if ((b1 & 0xFBFF) == 0xF20F && !(b2 & 0x8000) && ((b2 >> 8) & 0xF) == rt) {
+            adr_at = at - 10;
+            const uint32_t imm = ((b1 >> 10) & 1) << 11 | ((b2 >> 12) & 7) << 8 | (b2 & 0xFF);
+            base = ((adr_at + 4) & ~3u) + imm;
+        }
+    }
+    if (!base) return out;
+    const auto bound = thumb_cmp_bound(r, adr_at, ri);
+    if (!bound || *bound >= kMaxEntries) return out;
+    for (uint32_t i = 0; i <= *bound; ++i) {
+        if (!r.ok(*base + 4 * i, 4)) break;
+        const uint32_t t = *base + r.u32(*base + 4 * i);
+        if (elf.in_exec(t & ~1u)) out.push_back({t & ~1u, (t & 1) != 0});
+    }
+    return out;
+}
+
 }  // namespace
+
+std::optional<uint32_t> ElfScan::offset_to_vaddr(uint32_t offset) const {
+    for (const auto& l : loads) {
+        if (offset >= l.offset && offset - l.offset < l.filesz) return l.vaddr + (offset - l.offset);
+    }
+    return std::nullopt;
+}
 
 char ElfScan::mapping_at(uint32_t offset) const {
     auto it = mapping.upper_bound(offset);
@@ -153,6 +369,7 @@ ElfScan scan_elf(const std::vector<uint8_t>& data) {
             e.exidx_starts.insert(*fo);
             if (fn & 1) e.symbols[*fo] = true;
         }
+        add_exception_handling(r, off, vaddr, size, e);
     }
     bool have_sections = false;
     for (uint16_t i = 0; i < shnum; ++i) {
@@ -231,19 +448,13 @@ std::vector<std::pair<uint32_t, bool>> jump_table_targets(const std::vector<uint
     const Reader r{data};
     std::vector<std::pair<uint32_t, bool>> out;
     constexpr uint32_t kMaxEntries = 4096;
+    if (thumb && (r.u16(at) & 0xFF87) == 0x4700) return thumb_pic_table_targets(r, elf, at);
     if (thumb) {
         const uint16_t hw1 = r.u16(at), hw2 = r.u16(at + 2);
         if (hw1 != 0xE8DF || (hw2 & 0xFFE0) != 0xF000) return out;  // tbb/tbh [pc, rM]
         const bool half = hw2 & 0x10;
         const uint32_t rm = hw2 & 0xF;
-        // Bound: "cmp rM, #imm" within the 16 bytes before.
-        std::optional<uint32_t> bound;
-        for (uint32_t back = 2; back <= 16 && back <= at && !bound; back += 2) {
-            const uint16_t h = r.u16(at - back);
-            if (rm < 8 && (h & 0xFF00u) == (0x2800u | (rm << 8))) bound = h & 0xFFu;
-            const uint16_t h2 = r.u16(at - back + 2);
-            if (h == static_cast<uint16_t>(0xF1B0 | rm) && (h2 & 0x8F00) == 0x0F00 && !(h & 0x0400) && (h2 & 0x7000) == 0) bound = h2 & 0xFF;
-        }
+        const std::optional<uint32_t> bound = thumb_cmp_bound(r, at, rm);
         if (!bound || *bound >= kMaxEntries) return out;
         const uint32_t base = at + 4;
         for (uint32_t i = 0; i <= *bound; ++i) {

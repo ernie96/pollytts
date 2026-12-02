@@ -6,8 +6,11 @@ ran. It does not need voice data: the .ipa from CI gets the voice added afterwar
 add_voice.py. The zip contains Amazon's engine binaries, so it may only be uploaded to a private
 repository (see ios/README.md).
 
-  python -I ios/make_engine_inputs.py VOICE_ID --cov FILE [--cov FILE ...] [--record-coverage]
-                                      [--bundle DIR] [--out DIR]
+  python -I ios/make_engine_inputs.py VOICE_ID [VOICE_ID ...] [--name NAME] --cov FILE [--cov FILE ...]
+                                      [--record-coverage] [--bundle DIR] [--out DIR]
+
+Several voices of one engine can go into one build (one .ipa with all of them); --name then names
+the zip, pollytts-engine-NAME.zip, and NAME is what the workflow's voice field takes.
 
 --cov adds an existing coverage file (PEMU_COVERAGE output, see tests/ios/coverage_run.py). Give the
 engine's usual ones (Salli and Vicki for neural voices, Nina and Silke for Ivona voices).
@@ -103,13 +106,22 @@ def record_coverage(engine: str, voice_id: str, out: Path) -> Path:
     return cov
 
 
-def build(bundle: Path, voice_id: str, covs: list[Path], out: Path) -> Path:
-    info = voice_files.find_voice(bundle, voice_id)
-    engine = info.engine
-    rels = [p.as_posix() for p in voice_files.voice_files(bundle, voice_id)]
-    elf = [r for r in rels if is_elf(bundle / r)]
+def build(bundle: Path, voice_ids: list[str], covs: list[Path], out: Path, name: str | None = None) -> Path:
+    """One zip for the voices (all of one engine); NAME names it, default the only voice's id."""
+    if len(voice_ids) > 1 and not name:
+        raise SystemExit("give --name for a build with several voices (for example neural-all)")
+    name = name or voice_ids[0]
+    infos = [voice_files.find_voice(bundle, v) for v in voice_ids]
+    engines = {i.engine for i in infos}
+    if len(engines) != 1:
+        raise SystemExit("all voices of one build must use the same engine (neural or ivona)")
+    engine = engines.pop()
+    elf: list[str] = []
+    for vid in voice_ids:
+        rels = [p.as_posix() for p in voice_files.voice_files(bundle, vid)]
+        elf += [r for r in rels if r not in elf and is_elf(bundle / r)]
     if not elf:
-        raise SystemExit(f"{voice_id}: no ELF files found; is {bundle} the voice bundle?")
+        raise SystemExit(f"no ELF files found; is {bundle} the voice bundle?")
     calls = bundle / TFLITE_CALLS
     if not calls.is_file():
         raise SystemExit(f"missing {calls}")
@@ -117,24 +129,27 @@ def build(bundle: Path, voice_id: str, covs: list[Path], out: Path) -> Path:
     covered = set()
     for c in covs:
         covered |= coverage_paths(c)
-    missing = sorted(
-        guest_path(engine, r) for r in elf if voice_specific(engine, voice_id, r) and guest_path(engine, r) not in covered
-    )
+    missing = sorted({
+        f"{guest_path(engine, r)} ({vid})"
+        for vid in voice_ids for r in elf
+        if voice_specific(engine, vid, r) and guest_path(engine, r) not in covered
+    })
     # A voice library none of the coverage files mention would not be translated, and the voice
     # would stop on its first sentence. (Small libraries the engine only reads may be listed too.)
     if missing:
         raise SystemExit(
-            "no coverage for these libraries of the voice:\n  " + "\n  ".join(missing)
-            + "\nrun again with --record-coverage, or give a coverage file recorded with this voice"
+            "no coverage for these libraries:\n  " + "\n  ".join(missing)
+            + "\nrun again with --record-coverage, or give a coverage file recorded with that voice"
         )
 
     out.mkdir(parents=True, exist_ok=True)
-    zpath = out / f"pollytts-engine-{voice_id}.zip"
+    zpath = out / f"pollytts-engine-{name}.zip"
     manifest = {
         "format": FORMAT,
         "engine": engine,
-        "voice": voice_id,
-        "voice_name": info.name,
+        "voice": name,
+        "voices": list(voice_ids),
+        "voice_name": infos[0].name if len(infos) == 1 else name,
         "mounts": [[g, f"bundle/{h}"] for g, h in MOUNTS[engine]],
         "coverage": [f"coverage/{i:02d}_{c.name}" for i, c in enumerate(covs)],
         "tflite_calls": f"bundle/{TFLITE_CALLS}",
@@ -154,7 +169,8 @@ def build(bundle: Path, voice_id: str, covs: list[Path], out: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("voice")
+    ap.add_argument("voices", nargs="+")
+    ap.add_argument("--name", help="name of the build when it has several voices (zip pollytts-engine-NAME.zip)")
     ap.add_argument("--cov", action="append", default=[], type=Path)
     ap.add_argument("--record-coverage", action="store_true")
     ap.add_argument("--bundle", type=Path, default=ROOT / "bundle")
@@ -166,10 +182,11 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"no coverage file {c}")
     if a.record_coverage:
         a.out.mkdir(parents=True, exist_ok=True)
-        covs.append(record_coverage(voice_files.find_voice(a.bundle, a.voice).engine, a.voice, a.out))
+        for v in a.voices:
+            covs.append(record_coverage(voice_files.find_voice(a.bundle, v).engine, v, a.out))
     if not covs:
         raise SystemExit("give at least one --cov file or --record-coverage")
-    zpath = build(a.bundle, a.voice, covs, a.out)
+    zpath = build(a.bundle, a.voices, covs, a.out, a.name)
     print(f"wrote {zpath} ({zpath.stat().st_size / 1e6:.1f} MB)")
     return 0
 

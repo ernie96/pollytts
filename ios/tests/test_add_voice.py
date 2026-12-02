@@ -191,6 +191,47 @@ class AddVoiceTest(unittest.TestCase):
         self.assertEqual(manifest["voices"][0]["name"], "Amy")
         self.assertEqual(manifest["voices"][0]["gender"], "Female")
 
+    def _both_neural_build(self) -> dict:
+        return build_info(self.bundle, "neural", "neural-all",
+                          NEURAL_LIBS + ["madeleine_ntts/ivonatts/liblanguage_french.so"])
+
+    def test_adds_several_voices_sharing_files_once(self) -> None:
+        ipa = make_ipa(self.root / "ci.ipa", self._both_neural_build())
+        out = add_voice.add_voice(ipa, self.bundle, ["en_us_salli24_a11y", "fr_fr_lea24_a11y"], self.root / "out.ipa")
+        with zipfile.ZipFile(out) as z:
+            names = z.namelist()
+            manifest = json.loads(z.read(APPEX + "VoiceData/voices.json"))
+        self.assertEqual([v["id"] for v in manifest["voices"]], ["en_us_salli24_a11y", "fr_fr_lea24_a11y"])
+        data = APPEX + "VoiceData/"
+        self.assertIn(data + "madeleine_ntts/ivonatts/liblanguage_french.so", names)
+        self.assertIn(data + "madeleine_ntts/ivonatts/liblanguage_english.so", names)
+        # Files both voices use are stored once (a duplicate zip entry would break the .ipa).
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_all_adds_every_voice_the_build_covers(self) -> None:
+        ipa = make_ipa(self.root / "ci.ipa", self._both_neural_build())
+        out = add_voice.add_voice(ipa, self.bundle, ["all"], self.root / "out.ipa")
+        with zipfile.ZipFile(out) as z:
+            manifest = json.loads(z.read(APPEX + "VoiceData/voices.json"))
+        self.assertEqual(sorted(v["id"] for v in manifest["voices"]), ["en_us_salli24_a11y", "fr_fr_lea24_a11y"])
+        # A build without French code: "all" leaves Léa out instead of failing.
+        ipa2 = make_ipa(self.root / "ci2.ipa", build_info(self.bundle, "neural", "en_us_salli24_a11y", NEURAL_LIBS))
+        out2 = add_voice.add_voice(ipa2, self.bundle, ["all"], self.root / "out2.ipa")
+        with zipfile.ZipFile(out2) as z:
+            manifest = json.loads(z.read(APPEX + "VoiceData/voices.json"))
+        self.assertEqual([v["id"] for v in manifest["voices"]], ["en_us_salli24_a11y"])
+
+    def test_refuses_duplicate_voice(self) -> None:
+        ipa = make_ipa(self.root / "ci.ipa", self._both_neural_build())
+        with self.assertRaisesRegex(add_voice.AddVoiceError, "more than once"):
+            add_voice.add_voice(ipa, self.bundle, ["en_us_salli24_a11y", "en_us_salli24_a11y"], self.root / "o.ipa")
+
+    def test_command_line_several_voices(self) -> None:
+        ipa = make_ipa(self.root / "ci.ipa", self._both_neural_build())
+        rc = add_voice.main([str(ipa), "en_us_salli24_a11y", "fr_fr_lea24_a11y", "--bundle", str(self.bundle)])
+        self.assertEqual(rc, 0)
+        self.assertTrue((self.root / "PollyTTS-neural-all.ipa").is_file())
+
     def test_rejects_ipa_without_build_info_or_extension(self) -> None:
         ipa = make_ipa(self.root / "ci.ipa", None)
         with self.assertRaisesRegex(add_voice.AddVoiceError, "aot_build.json is missing"):

@@ -120,19 +120,61 @@ def check_build(build: dict, bundle: Path, voice: VoiceEntry, files: list[Path])
             raise AddVoiceError(f"{key} differs from the file this .ipa was built from. Build an .ipa for {voice.id}.")
 
 
-def add_voice(ipa: Path, bundle: Path, voice_id: str, out: Path) -> Path:
-    if out.resolve() == ipa.resolve():
-        raise AddVoiceError("the output file must differ from the input .ipa")
-    voice = voice_entry(bundle, voice_id)
-    files = voice_files.voice_files(bundle, voice_id)
-    with zipfile.ZipFile(ipa) as zin:
-        names = zin.namelist()
-        appex = find_appex(names)
+def covered_voices(build: dict, bundle: Path) -> list[str]:
+    """Every voice in the bundle whose engine files this build has translated code for."""
+    found = []
+    for v in voice_files.list_voices(bundle):
+        if v.engine != build.get("engine"):
+            continue
         try:
-            build = json.loads(zin.read(appex + BUILD_INFO))
+            check_build(build, bundle, voice_entry(bundle, v.id), voice_files.voice_files(bundle, v.id))
+        except AddVoiceError:
+            continue
+        found.append(v.id)
+    if not found:
+        raise AddVoiceError("no voice in the bundle matches the engine files this .ipa was built from")
+    return found
+
+
+def default_output(folder: Path, voice_ids: list[str], build_name: str) -> Path:
+    """PollyTTS-VOICE.ipa for one voice; for several, named after the build (PollyTTS-neural-all.ipa)."""
+    single = len(voice_ids) == 1 and voice_ids != ["all"]
+    return folder / f"PollyTTS-{voice_ids[0] if single else build_name}.ipa"
+
+
+def read_build(ipa: Path) -> dict:
+    with zipfile.ZipFile(ipa) as z:
+        appex = find_appex(z.namelist())
+        try:
+            return json.loads(z.read(appex + BUILD_INFO))
         except KeyError:
             raise AddVoiceError(f"{appex}{BUILD_INFO} is missing; use the .ipa from the iOS workflow") from None
-        check_build(build, bundle, voice, files)
+
+
+def add_voice(ipa: Path, bundle: Path, voice_ids: str | list[str], out: Path) -> Path:
+    """Adds the voices (or "all": every voice the build covers) to a copy of the .ipa."""
+    if out.resolve() == ipa.resolve():
+        raise AddVoiceError("the output file must differ from the input .ipa")
+    ids = [voice_ids] if isinstance(voice_ids, str) else list(voice_ids)
+    build = read_build(ipa)
+    if ids == ["all"]:
+        ids = covered_voices(build, bundle)
+    if len(set(ids)) != len(ids):
+        raise AddVoiceError("a voice is listed more than once")
+    voices = []
+    files: list[Path] = []
+    for vid in ids:
+        voice = voice_entry(bundle, vid)
+        vfiles = voice_files.voice_files(bundle, vid)
+        check_build(build, bundle, voice, vfiles)
+        voices.append(voice)
+        files += [f for f in vfiles if f not in files]
+    # The extension runs one engine at one sample rate for all its voices.
+    rates = {v.sample_rate for v in voices}
+    if len(rates) > 1:
+        raise AddVoiceError(f"these voices have different sample rates ({sorted(rates)}); use one .ipa per rate")
+    with zipfile.ZipFile(ipa) as zin:
+        appex = find_appex(zin.namelist())
         data_prefix = appex + DATA_DIR + "/"
         tmp = out.with_name(out.name + ".part")
         try:
@@ -142,7 +184,7 @@ def add_voice(ipa: Path, bundle: Path, voice_id: str, out: Path) -> Path:
                         continue  # replaced below
                     with zin.open(info) as src, zout.open(info, "w") as dst:
                         shutil.copyfileobj(src, dst, 1 << 20)
-                manifest = {"voices": [voice.as_json()]}
+                manifest = {"voices": [v.as_json() for v in voices]}
                 zout.writestr(data_prefix + "voices.json", json.dumps(manifest, indent=2) + "\n")
                 for rel in files:
                     path = bundle / rel
@@ -190,18 +232,20 @@ def ipa_password() -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("ipa", type=Path, help="the .ipa.7z downloaded from the workflow, or an .ipa")
-    ap.add_argument("voice")
+    ap.add_argument("voices", nargs="+", help="voice ids, or 'all' for every voice the build covers")
     ap.add_argument("--bundle", type=Path, default=ROOT / "bundle")
     ap.add_argument("--out", type=Path)
     a = ap.parse_args(argv)
-    out = a.out or a.ipa.with_name(f"PollyTTS-{a.voice}.ipa")
+    folder = (a.out.parent if a.out else a.ipa.parent).resolve()
     try:
         if a.ipa.name.lower().endswith(".7z"):
-            with tempfile.TemporaryDirectory(dir=out.resolve().parent) as work:
+            with tempfile.TemporaryDirectory(dir=folder) as work:
                 ipa = decrypt_ipa(a.ipa, Path(work), ipa_password())
-                result = add_voice(ipa, a.bundle, a.voice, out)
+                out = a.out or default_output(a.ipa.parent, a.voices, read_build(ipa)["voice"])
+                result = add_voice(ipa, a.bundle, a.voices, out)
         else:
-            result = add_voice(a.ipa, a.bundle, a.voice, out)
+            out = a.out or default_output(a.ipa.parent, a.voices, read_build(a.ipa)["voice"])
+            result = add_voice(a.ipa, a.bundle, a.voices, out)
     except (AddVoiceError, zipfile.BadZipFile, OSError) as e:
         print(f"add_voice: {e}", file=sys.stderr)
         return 1

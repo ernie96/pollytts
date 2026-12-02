@@ -16,10 +16,10 @@ build (`aotgen`, see `docs/IOS_PLAN.md`) and compiled for the iPhone. The emulat
 
 Translated code only exists for the libraries it was made from, and those differ between voices
 (each Ivona voice has its own engine libraries; neural voices have one library per language). So
-each build is for one voice:
+each build is for a chosen set of voices of one engine, for example all 21 neural voices:
 
-1. On Windows, `make_engine_inputs.py` packs that voice's engine libraries and coverage files
-   into `pollytts-engine-VOICE.zip`. No voice data goes into it.
+1. On Windows, `make_engine_inputs.py` packs those voices' engine libraries and coverage files
+   into `pollytts-engine-NAME.zip`. No voice data goes into it.
 2. You upload the zip to a release in a second, private GitHub repository that only holds these
    zips.
 3. The `iOS` workflow, in the public repository with the source code, downloads the zip,
@@ -63,13 +63,24 @@ The workflow's first step stops with a message naming whichever of these is miss
 
 ## Making the engine zip (Windows)
 
-Coverage files for the four tested voices are in `ios\engine_inputs\coverage`. Use the engine's two
-files together with any voice:
+Coverage files are in `ios\engine_inputs\coverage`: `salli_a`, `vicki_a`, `nina_a` and `silke_a`
+from the English corpus, and `VOICE_lang.txt` for one neural voice per language library, recorded
+with that language's text from `tests\ios\lang` (written by `tests\ios\make_lang_corpora.py`).
+
+One voice:
 
     python -I ios\make_engine_inputs.py en_us_salli24_a11y --cov ios\engine_inputs\coverage\salli_a.txt --cov ios\engine_inputs\coverage\vicki_a.txt
     python -I ios\make_engine_inputs.py eng.usa.nina --cov ios\engine_inputs\coverage\nina_a.txt --cov ios\engine_inputs\coverage\silke_a.txt
 
-This writes `ios\engine_inputs\pollytts-engine-VOICE.zip` (Salli 9.4 MB, Nina 50 MB).
+Several voices of one engine go into one build with `--name`; list the voice ids and give every
+coverage file that covers their libraries. All 21 neural voices, from PowerShell:
+
+    $voices = python -I packaging\voice_files.py bundle | Where-Object { $_ -match '\sneural\s' } | ForEach-Object { ($_ -split '\s+')[0] }
+    $covs = Get-ChildItem ios\engine_inputs\coverage\*_lang.txt, ios\engine_inputs\coverage\salli_a.txt, ios\engine_inputs\coverage\vicki_a.txt | ForEach-Object { '--cov', $_.FullName }
+    python -I ios\make_engine_inputs.py @voices --name neural-all @covs
+
+This writes `ios\engine_inputs\pollytts-engine-NAME.zip` (Salli 9.4 MB, Nina 50 MB, neural-all
+20.9 MB). The workflow's "Voice id" field takes NAME (`neural-all`).
 
 For any other voice whose libraries no coverage file mentions, the script stops and names them. Add
 `--record-coverage`: it speaks `tests\ios\corpus_a.txt` with that voice under
@@ -125,14 +136,20 @@ that has not been measured either.
 ## Adding the voice (Windows)
 
     python -I ios\add_voice.py PollyTTS-neural-en_us_salli24_a11y-unsigned.ipa.7z en_us_salli24_a11y
+    python -I ios\add_voice.py PollyTTS-neural-neural-all-unsigned.ipa.7z all
+
+Give one or more voice ids, or `all` for every voice in `bundle` whose engine files the .ipa has
+translated code for. Files several voices use are added once. All voices of one .ipa must have the
+same sample rate (neural 24000, Ivona 22050), because the extension plays them at one rate.
 
 It asks for the password (the `IPA_PASSWORD` secret; nothing is echoed while you type), or reads it
 from the environment variable `POLLYTTS_IPA_PASSWORD`. It needs 7-Zip installed. The decrypted .ipa
 without a voice is only kept in a temporary folder.
 
-This writes `PollyTTS-en_us_salli24_a11y.ipa` next to the input (`--out FILE` to choose). It copies
-the voice's files from `bundle` (`--bundle DIR` for another folder) into the extension, writes
-the voice list the app and extension read, and replaces any voice already in the .ipa. It refuses a
+This writes `PollyTTS-VOICE.ipa` for one voice, or `PollyTTS-NAME.ipa` (for example
+`PollyTTS-neural-all.ipa`) for several, next to the input (`--out FILE` to choose). It copies the
+voices' files from `bundle` (`--bundle DIR` for another folder) into the extension, writes the
+voice list the app and extension read, and replaces any voices already in the .ipa. It refuses a
 voice whose engine files differ from the ones the .ipa was built from, because that voice's code
 was not translated and it could not speak.
 
@@ -191,9 +208,9 @@ The first sentence after choosing the voice can take a few seconds while the eng
 
 - Not built or run on iOS yet (see Status).
 - Memory: other developers report that iOS ends speech extensions at around 60 to 80 MB. The
-  emulator must map voice files and libraries from the file instead of copying them; that is being
-  added. Until then Ivona voices (263 to 434 MB of data) will certainly not fit, and neural voices
-  probably not either.
+  emulator maps voice files and libraries from the files instead of copying them (on Windows this
+  halved private memory), and pages that come from files should not count the way copied memory
+  does. Whether that keeps a voice under the limit on an iPhone has not been measured.
 - The emulator reserves 4 GB of address space for the guest. Whether an extension may do that on
   iOS is not known.
 - Translation is based on coverage of test sentences. Text that reaches code no coverage file saw
@@ -201,7 +218,7 @@ The first sentence after choosing the voice can take a few seconds while the eng
   (subsystem `land.melendez.pollytts.voice`), and nothing is spoken.
 - Speech rate and pitch are read from the SSML the system sends (`prosody` rate and pitch). Whether
   VoiceOver's rate setting arrives that way has not been checked.
-- One voice per .ipa. A second voice of the same engine would need its own build, and two
-  installed copies of the app need different bundle IDs (Sideloadly can change them).
+- One engine per .ipa: neural and Ivona voices need separate builds, and two installed copies of
+  the app need different bundle IDs (Sideloadly can change them).
 - TensorFlow Lite for the neural voices is version 2.17.0 from Google's iOS release; the Windows build
   uses 2.10.1. The model is expected to load in the newer version, but this is untested.

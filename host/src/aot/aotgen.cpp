@@ -150,6 +150,8 @@ public:
                      "aotgen: %zu blocks translated (%zu guest instructions), %zu rejected; %zu function starts "
                      "translated in both modes; %zu jump-table targets; %zu linked roots; %zu after function ends\n",
                      total_blocks_, total_insns_, rejected_, both_modes_, jump_table_targets_, linked_roots_, gap_roots_);
+        std::fprintf(stderr, "aotgen: %zu personality routines, %zu exception landing pads, %zu computed ARM code addresses\n",
+                     eh_roots_, eh_pads_, arm_computed_);
         for (const auto& [why, n] : reject_reasons_) std::fprintf(stderr, "aotgen:   rejected (%s): %zu\n", why.c_str(), n);
         if (opt_.count_only) {
             std::vector<std::pair<std::string, size_t>> v(op_counts_.begin(), op_counts_.end());
@@ -299,6 +301,32 @@ private:
         }
     }
 
+    // An ARM-state code address computed in code (bit 0 clear) that names no known function start:
+    // small functions without an exidx entry passed as callbacks, and Thumb-to-ARM long-branch
+    // veneers (movw/movt/add ip, pc; bx ip). Accepted where the word there is an unconditional
+    // ARM instruction and not data (mapping symbol, literal pool); offset tables and other data
+    // rarely have 0xE in the top nibble. The word before must end the code before it (a branch,
+    // a return, a call to a function that does not return, padding) or not be an unconditional
+    // instruction (a literal pool, a conditional instruction), as before a function start.
+    static bool arm_code_at(const Lib& lib, uint32_t off, const std::set<uint32_t>& literal_words) {
+        if ((off & 3) || off < 4 || off + 4 > lib.data.size() || lib.elf.mapping_at(off) == 'd' ||
+            literal_words.count(off)) {
+            return false;
+        }
+        uint32_t w = 0, prev = 0;
+        std::memcpy(&w, lib.data.data() + off, 4);
+        std::memcpy(&prev, lib.data.data() + off - 4, 4);
+        if ((w >> 28) != 0xE) return false;
+        if ((prev >> 28) != 0xE || literal_words.count(off - 4)) return true;
+        const bool branch = (prev & 0x0E000000) == 0x0A000000;           // b, bl
+        const bool bx = (prev & 0x0FFFFFF0) == 0x012FFF10;               // bx rM
+        const bool ldm_pc = (prev & 0x0E108000) == 0x08108000;           // ldm/pop with pc
+        const bool ldr_pc = (prev & 0x0C10F000) == 0x0410F000;           // ldr pc, [...]
+        const bool mov_pc = (prev & 0x0FFFFFF0) == 0x01A0F000;           // mov pc, rM
+        const bool nop = prev == 0xE1A00000 || prev == 0xE320F000;
+        return branch || bx || ldm_pc || ldr_pc || mov_pc || nop;
+    }
+
     bool covered(const Lib& lib, uint32_t off) const {
         auto it = std::upper_bound(lib.covered.begin(), lib.covered.end(), std::make_pair(off, UINT32_MAX));
         if (it == lib.covered.begin()) return false;
@@ -310,6 +338,13 @@ private:
         std::set<BlockKey> roots = lib.roots;
         if (opt_.discover == Options::Discover::Linked) add_linked_roots(lib, roots);
         if (opt_.discover >= Options::Discover::Exports) add_static_roots(lib, roots);
+        // The unwinder calls the personality routine an .ARM.extab entry names through a pointer
+        // (in a shared library, usually this library's PLT entry for __gxx_personality_v0).
+        if (opt_.discover >= Options::Discover::Linked) {
+            for (const auto& [off, t] : lib.elf.personalities) {
+                if (roots.insert({off, t ? 1u : 0u}).second) ++eh_roots_;
+            }
+        }
         std::set<uint32_t> function_starts(lib.elf.exidx_starts.begin(), lib.elf.exidx_starts.end());
         for (const auto& [off, t] : lib.elf.symbols) function_starts.insert(off);
         auto reachable = [&](uint32_t off) {
@@ -329,6 +364,7 @@ private:
             bool thumb;
         };
         std::vector<Ending> endings;  // blocks after which control does not fall through
+        std::set<uint32_t> eh_done;   // functions whose landing pads were added
         for (;;) {
         while (!work.empty()) {
             const BlockKey key = work.front();
@@ -385,7 +421,11 @@ private:
                     const uint32_t off = v & ~1u;
                     if (!lib.elf.in_text(off)) continue;
                     const bool known = lib.elf.exidx_starts.count(off) || lib.elf.symbols.count(off);
-                    if (known || (v & 1)) {
+                    // The PC read by an instruction of this block (it + 8) is not a pointer.
+                    const bool pc_read = off >= key.offset && off < end + 8;
+                    const bool arm = !known && !(v & 1) && !pc_read && arm_code_at(lib, off, literal_words);
+                    if (known || (v & 1) || arm) {
+                        if (arm && !seen.count({off, 0u})) ++arm_computed_;
                         enqueue({off, v & 1});
                         function_starts.insert(off);
                     }
@@ -425,10 +465,7 @@ private:
             }
             lo.blocks.push_back(std::move(tb));
         }
-        // Code that follows the end of a function (after padding and its literal pool) is usually
-        // another function. Functions reached only through pointers the analysis cannot see
-        // (computed at run time, passed between libraries) are found this way.
-        if (opt_.discover < Options::Discover::Linked || !opt_.gap_fill) break;
+        if (opt_.discover < Options::Discover::Linked) break;
         std::vector<std::pair<uint32_t, uint32_t>> spans;
         for (const auto& tb : lo.blocks) spans.push_back({tb.key.offset, std::max(tb.end_offset, tb.key.offset + 2)});
         std::sort(spans.begin(), spans.end());
@@ -436,7 +473,35 @@ private:
             auto it = std::upper_bound(spans.begin(), spans.end(), std::make_pair(off, UINT32_MAX));
             return it != spans.begin() && off < std::prev(it)->second;
         };
+        // Landing pads: when an exception passes through a function, the personality routine
+        // enters its cleanup or catch code through the unwinder. Every function with translated
+        // code can be on the stack then; its pads run in the function's instruction set.
         size_t added = 0;
+        {
+            std::map<uint32_t, uint32_t> modes;  // translated block offset -> upper
+            for (const auto& tb : lo.blocks) modes.emplace(tb.key.offset, tb.key.upper & 1);
+            for (const auto& [fn, ef] : lib.elf.eh_functions) {
+                if (eh_done.count(fn)) continue;
+                auto it = modes.lower_bound(fn);
+                if (it == modes.end() || it->first >= ef.end) continue;
+                eh_done.insert(fn);
+                for (uint32_t pad : ef.pads) {
+                    const BlockKey k{pad, it->second};
+                    if (seen.count(k)) continue;
+                    enqueue(k);
+                    ++added;
+                    ++eh_pads_;
+                }
+            }
+        }
+        // Code that follows the end of a function (after padding and its literal pool) is usually
+        // another function. Functions reached only through pointers the analysis cannot see
+        // (computed at run time, passed between libraries) are found this way.
+        if (!opt_.gap_fill) {
+            if (!added) break;
+            continue;
+        }
+        size_t gap_added = 0;
         for (const auto& e : endings) {
             uint32_t p = e.end;
             const uint32_t step = e.thumb ? 2 : 4;
@@ -468,11 +533,11 @@ private:
             if (seen.count(k)) continue;
             enqueue(k);
             function_starts.insert(p);
-            ++added;
+            ++gap_added;
         }
         endings.clear();
-        gap_roots_ += added;
-        if (!added) break;
+        gap_roots_ += gap_added;
+        if (!added && !gap_added) break;
         }
         std::sort(lo.blocks.begin(), lo.blocks.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
         std::fprintf(stderr, "aotgen: %s: %zu blocks, %zu rejected, %zu function starts\n", lib.guest_path.c_str(),
@@ -532,6 +597,7 @@ private:
     size_t linked_roots_ = 0;
     std::string rejected_list_;
     size_t gap_roots_ = 0;
+    size_t eh_roots_ = 0, eh_pads_ = 0, arm_computed_ = 0;
 };
 
 int usage() {
