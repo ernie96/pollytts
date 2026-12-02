@@ -1,0 +1,43 @@
+diff --git a/tensorflow/lite/CMakeLists.txt b/tensorflow/lite/CMakeLists.txt
+index 70642fdd..596081a6 100644
+--- a/tensorflow/lite/CMakeLists.txt
++++ b/tensorflow/lite/CMakeLists.txt
+@@ -533,7 +533,9 @@ target_link_libraries(tensorflow-lite
+ )
+ 
+ if (NOT BUILD_SHARED_LIBS)
+-  list(APPEND TFLITE_TARGET_PUBLIC_OPTIONS "-DTFL_STATIC_LIBRARY_BUILD")
++  # PRIVATE, so that tensorflowlite_c (a DLL linking this static library) keeps its
++  # __declspec(dllexport) markers on Windows.
++  list(APPEND TFLITE_TARGET_PRIVATE_OPTIONS "-DTFL_STATIC_LIBRARY_BUILD")
+ endif()
+ 
+ target_compile_options(tensorflow-lite
+diff --git a/tensorflow/lite/c/CMakeLists.txt b/tensorflow/lite/c/CMakeLists.txt
+index 6abe3b45..321345da 100644
+--- a/tensorflow/lite/c/CMakeLists.txt
++++ b/tensorflow/lite/c/CMakeLists.txt
+@@ -63,7 +63,7 @@ endif()
+ add_library(tensorflowlite_c ${TFLITE_C_LIBTYPE}
+   builtin_op_data.h
+   common.h
+-  common.c
++  common.cc
+   c_api_types.h
+   c_api.h
+   c_api.cc
+diff --git a/tensorflow/lite/tools/cmake/modules/fft2d/CMakeLists.txt b/tensorflow/lite/tools/cmake/modules/fft2d/CMakeLists.txt
+index 0b0763a3..2e29d74f 100644
+--- a/tensorflow/lite/tools/cmake/modules/fft2d/CMakeLists.txt
++++ b/tensorflow/lite/tools/cmake/modules/fft2d/CMakeLists.txt
+@@ -38,7 +38,9 @@ add_library(fft2d_fft4f2d "${FFT2D_SOURCE_DIR}/fft4f2d.c")
+ target_include_directories(fft2d_fft4f2d PRIVATE "${FFT2D_SOURCE_DIR}")
+ 
+ add_library(fft2d_fftsg "${FFT2D_SOURCE_DIR}/fftsg.c")
+-target_link_libraries(fft2d_fftsg m)
++if(NOT MSVC)
++  target_link_libraries(fft2d_fftsg m)
++endif()
+ 
+ # Requires implementation of fft2d_alloc.
+ add_library(fft2d_fftsg2d "${FFT2D_SOURCE_DIR}/fftsg2d.c")

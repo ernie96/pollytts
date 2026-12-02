@@ -1,0 +1,22 @@
+# Only these paths are tracked; everything else in this folder (voice data, extracted engines,
+# builds, third-party sources) stays local.
+/*
+!/.gitignore
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/ios.yml
+!/host/
+/host/*
+!/host/src/
+!/android/
+/android/*
+!/android/app/
+/android/app/*
+!/android/app/src/
+/android/app/src/*
+!/android/app/src/main/
+/android/app/src/main/*
+!/android/app/src/main/cpp/
+!/ios/

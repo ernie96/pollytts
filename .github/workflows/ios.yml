@@ -1,0 +1,210 @@
+# Builds the unsigned iOS app (.ipa) for one voice's engine. See ios/README.md.
+#
+# The engine's ARM libraries come from a release asset (pollytts-engine-VOICE.zip, made with
+# ios/make_engine_inputs.py) in a separate private repository (variable ENGINE_INPUTS_REPO, read
+# with secret ENGINE_INPUTS_TOKEN). This repository can be public, which is what makes the macOS
+# runner free: neither the engine libraries nor the translated code are stored here, and the
+# .ipa is uploaded only inside a 7-Zip archive encrypted with secret IPA_PASSWORD, because
+# anyone can download the artifacts of a public repository.
+name: iOS
+
+on:
+  workflow_dispatch:
+    inputs:
+      voice:
+        description: Voice id the engine inputs were made for (release asset pollytts-engine-VOICE.zip)
+        required: true
+      release_tag:
+        description: Release that holds the engine inputs zip
+        required: true
+        default: ios-engine-inputs
+      aot_opt:
+        description: Compiler optimisation for the translated code (-O2, or -O1 to build faster)
+        required: true
+        default: -O2
+
+permissions:
+  contents: read
+
+env:
+  DYNARMIC_REPO: https://github.com/azahar-emu/dynarmic.git
+  DYNARMIC_COMMIT: a46601580d5512d324104f985b5f0209dc980ddc
+  BOOST_VERSION: 1.86.0
+  TFLITE_VERSION: 2.17.0
+  # From the TensorFlowLiteC 2.17.0 podspec (CocoaPods trunk).
+  TFLITE_URL: https://dl.google.com/tflite-release/ios/prod/tensorflow/lite/release/ios/release/32/20240729-115310/TensorFlowLiteC/2.17.0/0c10b3543e01f547/TensorFlowLiteC-2.17.0.tar.gz
+  IOS_DEPLOYMENT_TARGET: "16.0"
+
+jobs:
+  build:
+    # Only the repository owner may start a build; the secrets are never offered to anyone else.
+    if: github.actor == github.repository_owner
+    runs-on: macos-15
+    timeout-minutes: 340
+    steps:
+      - name: Check secrets
+        env:
+          IPA_PASSWORD: ${{ secrets.IPA_PASSWORD }}
+          ENGINE_TOKEN: ${{ secrets.ENGINE_INPUTS_TOKEN }}
+          ENGINE_REPO: ${{ vars.ENGINE_INPUTS_REPO }}
+          THIS_REPO: ${{ github.repository }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          [ -n "$IPA_PASSWORD" ] || { echo "::error::secret IPA_PASSWORD is not set"; exit 1; }
+          [ "${#IPA_PASSWORD}" -ge 12 ] || { echo "::error::IPA_PASSWORD must be at least 12 characters"; exit 1; }
+          if [ "$IS_PRIVATE" != "true" ]; then
+            [ -n "$ENGINE_REPO" ] && [ "$ENGINE_REPO" != "$THIS_REPO" ] || {
+              echo "::error::in a public repository, variable ENGINE_INPUTS_REPO must name a separate private repository"; exit 1; }
+            [ -n "$ENGINE_TOKEN" ] || { echo "::error::secret ENGINE_INPUTS_TOKEN is not set"; exit 1; }
+          fi
+
+      - name: Check inputs
+        env:
+          VOICE: ${{ inputs.voice }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          AOT_OPT: ${{ inputs.aot_opt }}
+        run: |
+          [[ "$VOICE" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::voice may only contain letters, digits, '.', '_' and '-'"; exit 1; }
+          [[ "$RELEASE_TAG" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::invalid release tag"; exit 1; }
+          [[ "$AOT_OPT" =~ ^-O[0-3s]$ ]] || { echo "::error::aot_opt must be -O0, -O1, -O2, -O3 or -Os"; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - name: Download engine inputs
+        env:
+          GH_TOKEN: ${{ secrets.ENGINE_INPUTS_TOKEN || github.token }}
+          ENGINE_REPO: ${{ vars.ENGINE_INPUTS_REPO || github.repository }}
+          VOICE: ${{ inputs.voice }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          gh release download "$RELEASE_TAG" --repo "$ENGINE_REPO" \
+            --pattern "pollytts-engine-$VOICE.zip" --dir "$RUNNER_TEMP/engine"
+          unzip -q "$RUNNER_TEMP/engine/pollytts-engine-$VOICE.zip" -d "$RUNNER_TEMP/engine/inputs"
+          rm "$RUNNER_TEMP/engine/pollytts-engine-$VOICE.zip"
+          python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["engine"], m["voice"])' \
+            "$RUNNER_TEMP/engine/inputs/manifest.json"
+
+      - name: Install build tools
+        run: brew install ninja xcodegen sevenzip
+
+      - name: Cache Dynarmic and Boost
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            host/third_party/dynarmic
+            host/third_party/boost
+          key: aotgen-deps-${{ env.DYNARMIC_COMMIT }}-boost-${{ env.BOOST_VERSION }}
+
+      - name: Fetch Dynarmic and Boost headers
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          git init -q host/third_party/dynarmic
+          git -C host/third_party/dynarmic remote add origin "$DYNARMIC_REPO"
+          git -C host/third_party/dynarmic fetch -q --depth 1 origin "$DYNARMIC_COMMIT"
+          git -C host/third_party/dynarmic checkout -q FETCH_HEAD
+          git -C host/third_party/dynarmic submodule update -q --init --recursive
+          b="boost_${BOOST_VERSION//./_}"
+          curl -fsSL "https://archives.boost.io/release/$BOOST_VERSION/source/$b.tar.gz" -o "$RUNNER_TEMP/boost.tar.gz"
+          mkdir -p host/third_party/boost/include
+          tar -xzf "$RUNNER_TEMP/boost.tar.gz" -C "$RUNNER_TEMP" "$b/boost"
+          mv "$RUNNER_TEMP/$b/boost" host/third_party/boost/include/boost
+
+      - name: Build aotgen
+        run: |
+          cmake -S ios/aotgen -B build/aotgen -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/aotgen --target aotgen -j "$(sysctl -n hw.ncpu)"
+
+      - name: Translate the engine's ARM code (aotgen)
+        id: aot
+        run: |
+          python3 ios/ci/run_aotgen.py "$RUNNER_TEMP/engine/inputs" build/aotgen/aotgen build/aot >> "$GITHUB_OUTPUT"
+          du -sh build/aot
+
+      - name: Build the C++ core for iOS
+        env:
+          AOT_OPT: ${{ inputs.aot_opt }}
+        run: |
+          cmake -S ios -B build/ios-core-build -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/build/ios-core" \
+            -DPOLLY_AOT_DIR="$PWD/build/aot" \
+            -DPOLLY_AOT_OPT="$AOT_OPT" \
+            -DPOLLY_TFLITE_CALLS_DIR="$RUNNER_TEMP/engine/inputs/bundle/common/tflite_stub"
+          cmake --build build/ios-core-build -j "$(sysctl -n hw.ncpu)"
+          cmake --install build/ios-core-build
+          ls -l build/ios-core/lib
+          # The translated C is no longer needed; it is large.
+          rm -rf build/aot/neural build/aot/ivona
+
+      - name: Cache TensorFlow Lite
+        id: tflite
+        uses: actions/cache@v4
+        with:
+          path: build/tflite
+          key: tflite-c-ios-${{ env.TFLITE_VERSION }}
+
+      - name: Fetch TensorFlow Lite for iOS
+        if: steps.tflite.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL "$TFLITE_URL" -o "$RUNNER_TEMP/tflite.tar.gz"
+          shasum -a 256 "$RUNNER_TEMP/tflite.tar.gz"
+          mkdir -p "$RUNNER_TEMP/tflite" build/tflite
+          tar -xzf "$RUNNER_TEMP/tflite.tar.gz" -C "$RUNNER_TEMP/tflite"
+          xcf="$(find "$RUNNER_TEMP/tflite" -type d -name TensorFlowLiteC.xcframework | head -n 1)"
+          [ -n "$xcf" ] || { echo "::error::TensorFlowLiteC.xcframework not found in the download"; exit 1; }
+          cp -R "$xcf" build/tflite/
+
+      - name: Check that TensorFlow Lite is a static library
+        run: |
+          lib="$(find build/tflite/TensorFlowLiteC.xcframework -path '*ios-arm64/*' -name TensorFlowLiteC -type f | head -n 1)"
+          file "$lib"
+          file "$lib" | grep -q "ar archive" || {
+            echo "::error::TensorFlowLiteC is not a static library; project.yml would have to embed it"; exit 1; }
+
+      - name: Generate the Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build the app (unsigned)
+        run: |
+          xcodebuild -project ios/PollyTTS.xcodeproj -target PollyTTS -configuration Release \
+            -sdk iphoneos -arch arm64 SYMROOT="$PWD/build/xcode" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package the .ipa
+        id: ipa
+        env:
+          ENGINE: ${{ steps.aot.outputs.engine }}
+          VOICE: ${{ steps.aot.outputs.voice }}
+        run: |
+          app="build/xcode/Release-iphoneos/PollyTTS.app"
+          appex="$app/PlugIns/PollyVoice.appex"
+          [ -d "$appex" ] || { echo "::error::the extension is missing from the app"; exit 1; }
+          cp build/aot/aot_build.json "$appex/aot_build.json"
+          mkdir -p build/ipa/Payload
+          cp -R "$app" build/ipa/Payload/
+          name="PollyTTS-$ENGINE-$VOICE-unsigned"
+          (cd build/ipa && zip -qry "../$name.ipa" Payload)
+          ls -l "build/$name.ipa"
+          du -sh "$appex"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Encrypt the .ipa
+        env:
+          NAME: ${{ steps.ipa.outputs.name }}
+          IPA_PASSWORD: ${{ secrets.IPA_PASSWORD }}
+        run: |
+          # AES-256, file names encrypted too (-mhe=on). Nothing unencrypted is uploaded.
+          (cd build && 7zz a -t7z -mx=1 -mhe=on "-p$IPA_PASSWORD" "$NAME.ipa.7z" "$NAME.ipa" > /dev/null)
+          rm -rf "build/$NAME.ipa" build/ipa
+          ls -l "build/$NAME.ipa.7z"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ipa.outputs.name }}
+          path: build/${{ steps.ipa.outputs.name }}.ipa.7z
+          retention-days: 14
+          compression-level: 0

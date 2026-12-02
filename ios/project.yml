@@ -1,0 +1,98 @@
+# XcodeGen project for the iOS app and its speech extension. CI runs `xcodegen generate` in this
+# folder; the generated PollyTTS.xcodeproj and Info.plist files are not kept in the repository.
+#
+# Before generating, CI puts:
+#   ../build/ios-core/lib/*.a                       the C++ core (ios/CMakeLists.txt)
+#   ../build/tflite/TensorFlowLiteC.xcframework     TensorFlow Lite for iOS (static)
+name: PollyTTS
+options:
+  bundleIdPrefix: land.melendez
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ARCHS: arm64
+    # Unsigned build; a sideloading tool signs the .ipa.
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+    DEVELOPMENT_TEAM: ""
+targets:
+  PollyTTS:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      - path: Extension/VoiceManifest.swift
+    info:
+      path: build_generated/App-Info.plist
+      properties:
+        CFBundleDisplayName: Polly TTS
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: land.melendez.pollytts
+        GENERATE_INFOPLIST_FILE: "NO"
+    dependencies:
+      - target: PollyVoice
+        embed: true
+  PollyVoice:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Extension
+        excludes:
+          - "*.h"
+    info:
+      path: build_generated/PollyVoice-Info.plist
+      properties:
+        CFBundleDisplayName: Polly TTS voice
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.AudioUnit-UI
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).AudioUnitViewController
+          NSExtensionAttributes:
+            AudioComponents:
+              - name: "Polly TTS: Voice"
+                description: Polly TTS voices
+                manufacturer: Pltt
+                type: ausp
+                subtype: plty
+                version: 1
+                sandboxSafe: true
+                tags:
+                  - Speech Synthesizer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: land.melendez.pollytts.voice
+        GENERATE_INFOPLIST_FILE: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: Extension/PollyVoice-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/core
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/../build/ios-core/lib
+        OTHER_LDFLAGS:
+          - -lpollytts_ios
+          - -lpollyemu_ios
+          - -lpolly_aot_code
+          - -lc++
+        DEAD_CODE_STRIPPING: "YES"
+        # The translated code is large; no debug symbols for it in the app.
+        DEBUG_INFORMATION_FORMAT: dwarf
+    dependencies:
+      - framework: ../build/tflite/TensorFlowLiteC.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreAudioKit.framework
