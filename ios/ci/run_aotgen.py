@@ -14,6 +14,8 @@ import sys
 from pathlib import Path
 
 FORMAT = 1
+# Real engines give hundreds of MB of C; an index file alone is a few KB.
+MIN_TRANSLATED_BYTES = 1 << 20
 
 
 def aotgen_command(inputs: Path, aotgen: Path, out: Path, manifest: dict) -> list[str]:
@@ -42,6 +44,11 @@ def main(argv: list[str]) -> int:
     print(" ".join(cmd), file=sys.stderr, flush=True)
     # aotgen prints statistics on stdout; keep stdout for the KEY=VALUE lines.
     subprocess.run(cmd, check=True, stdout=sys.stderr)
+    c_bytes = sum(p.stat().st_size for p in (out / manifest["engine"]).glob("*.c"))
+    if c_bytes < MIN_TRANSLATED_BYTES:
+        print(f"aotgen wrote only {c_bytes} bytes of C; the engine's code was not translated "
+              "(see the 'skipping' lines above)", file=sys.stderr)
+        return 1
     build_info = {
         "format": FORMAT,
         "engine": manifest["engine"],

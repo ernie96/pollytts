@@ -161,7 +161,9 @@ jobs:
         run: |
           lib="$(find build/tflite/TensorFlowLiteC.xcframework -path '*ios-arm64/*' -name TensorFlowLiteC -type f | head -n 1)"
           file "$lib"
-          file "$lib" | grep -q "ar archive" || {
+          # Google ships it as one prelinked object file (Mach-O "object"), which links statically
+          # like an ar archive. A dylib would have to be embedded instead.
+          file "$lib" | grep -qE "ar archive|Mach-O 64-bit object" || {
             echo "::error::TensorFlowLiteC is not a static library; project.yml would have to embed it"; exit 1; }
 
       - name: Generate the Xcode project

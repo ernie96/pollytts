@@ -203,6 +203,7 @@ private:
         size_t unmapped = 0;
         std::string line;
         while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();  // files written on Windows
             if (line.rfind("MAP ", 0) == 0) {
                 std::istringstream ss(line.substr(4));
                 std::string addr, path;
