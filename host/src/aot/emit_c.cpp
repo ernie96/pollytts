@@ -518,6 +518,9 @@ private:
     void require_nearest(IR::Inst& inst, size_t a) {
         if (imm(inst, a) != 0) throw Unsupported{IR::GetNameOf(inst.GetOpcode()) + " with non-nearest rounding"};
     }
+    void require_standard_fpscr(IR::Inst& inst, size_t a) {
+        if (imm(inst, a) != 0) throw Unsupported{IR::GetNameOf(inst.GetOpcode()) + " controlled by FPSCR"};
+    }
 
     // Opcodes that are a single expression of their arguments.
     std::string simple(IR::Inst& inst, size_t pos) {
@@ -703,6 +706,13 @@ private:
             case Opcode::FPVectorMin32: return "FVMIN32(" + A(0) + ", " + A(1) + vflags(inst, 2) + ")";
             case Opcode::FPVectorFromSignedFixed32: require_nearest(inst, 2); return "FVFIXS2S(" + A(0) + ", " + std::to_string(imm(inst, 1)) + vfz(inst, 3) + ")";
             case Opcode::FPVectorFromUnsignedFixed32: require_nearest(inst, 2); return "FVFIXU2S(" + A(0) + ", " + std::to_string(imm(inst, 1)) + vfz(inst, 3) + ")";
+            case Opcode::FPVectorToSignedFixed32:
+                return "FVTOFIXS32(" + A(0) + ", " + std::to_string(imm(inst, 1)) + ", " + std::to_string(imm(inst, 2)) + vfz(inst, 3) + ")";
+            case Opcode::FPVectorToUnsignedFixed32:
+                return "FVTOFIXU32(" + A(0) + ", " + std::to_string(imm(inst, 1)) + ", " + std::to_string(imm(inst, 2)) + vfz(inst, 3) + ")";
+            // Only the A32 forms (standard FPSCR) are implemented; A64 ones follow the FPCR.
+            case Opcode::FPVectorRecipEstimate32: require_standard_fpscr(inst, 1); return "FVRECPE32(" + A(0) + ")";
+            case Opcode::FPVectorRSqrtEstimate32: require_standard_fpscr(inst, 1); return "FVRSQRTE32(" + A(0) + ")";
             case Opcode::VectorEqual16: return "VEQ16(" + A(0) + ", " + A(1) + ")";
             case Opcode::VectorEqual32: return "VEQ32(" + A(0) + ", " + A(1) + ")";
             case Opcode::VectorEqual64: return "VEQ64(" + A(0) + ", " + A(1) + ")";
