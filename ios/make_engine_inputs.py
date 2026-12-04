@@ -129,11 +129,20 @@ def build(bundle: Path, voice_ids: list[str], covs: list[Path], out: Path, name:
     covered = set()
     for c in covs:
         covered |= coverage_paths(c)
-    missing = sorted({
-        f"{guest_path(engine, r)} ({vid})"
+    uncovered = {
+        (vid, guest_path(engine, r))
         for vid in voice_ids for r in elf
         if voice_specific(engine, vid, r) and guest_path(engine, r) not in covered
-    })
+    }
+    # Some Ivona voices (Silke, Sara, Charlotte, Mariana, Candela, Hindi Ira) never load their
+    # libvoice_*.so. If coverage was recorded with the voice itself (other libraries of its folder
+    # ran), a library it did not load is left out instead of stopping the build.
+    recorded = {vid for vid in voice_ids if engine == "ivona" and any(
+        p.startswith(f"{IVONA_VOICE_DIR}/{vid}/") for p in covered)}
+    for vid, g in sorted(uncovered):
+        if vid in recorded:
+            print(f"note: {vid} did not load {g} while speaking; it is not translated", file=sys.stderr)
+    missing = sorted(f"{g} ({vid})" for vid, g in uncovered if vid not in recorded)
     # A voice library none of the coverage files mention would not be translated, and the voice
     # would stop on its first sentence. (Small libraries the engine only reads may be listed too.)
     if missing:
