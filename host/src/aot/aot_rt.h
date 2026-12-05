@@ -1251,6 +1251,268 @@ AOT_V_USHIFT(VUSHL16, uint16_t, 8, 16)
 AOT_V_USHIFT(VUSHL32, uint32_t, 4, 32)
 AOT_V_USHIFT(VUSHL64, uint64_t, 2, 64)
 
+/* VRSHL by register (Dynarmic's RoundingShiftLeft): signed amount from the low byte of each lane
+ * of b; a right shift adds the last bit shifted out. Unsigned lanes shifted right by exactly the
+ * lane width keep that bit; signed ones give 0. */
+#define AOT_V_RSHIFT(NAME, T, U, N, BITS, IS_SIGNED)                     \
+    AOT_INLINE V128 NAME(V128 a, V128 b) {                                \
+        T x[N], y[N];                                                     \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        V_FROM(b, y);                                                     \
+        for (i = 0; i < N; ++i) {                                         \
+            const int s = (int8_t)((U)y[i] & 0xFF);                       \
+            if (s >= 0) {                                                 \
+                x[i] = s >= BITS ? (T)0 : (T)((U)x[i] << s);              \
+            } else {                                                      \
+                const int k = -s;                                         \
+                if (k > BITS || (IS_SIGNED && k == BITS)) {               \
+                    x[i] = 0;                                             \
+                } else {                                                  \
+                    const T bit = (T)((x[i] >> (k - 1)) & 1);             \
+                    x[i] = k == BITS ? bit : (T)((x[i] >> k) + bit);      \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
+        return V_TO(x);                                                   \
+    }
+AOT_V_RSHIFT(VRSHLS8, int8_t, uint8_t, 16, 8, 1)
+AOT_V_RSHIFT(VRSHLS16, int16_t, uint16_t, 8, 16, 1)
+AOT_V_RSHIFT(VRSHLS32, int32_t, uint32_t, 4, 32, 1)
+AOT_V_RSHIFT(VRSHLS64, int64_t, uint64_t, 2, 64, 1)
+AOT_V_RSHIFT(VRSHLU8, uint8_t, uint8_t, 16, 8, 0)
+AOT_V_RSHIFT(VRSHLU16, uint16_t, uint16_t, 8, 16, 0)
+AOT_V_RSHIFT(VRSHLU32, uint32_t, uint32_t, 4, 32, 0)
+AOT_V_RSHIFT(VRSHLU64, uint64_t, uint64_t, 2, 64, 0)
+
+/* VQSHL.U by register (Dynarmic's VectorUnsignedSaturatedShiftLeft); saturation sets QC. */
+#define AOT_V_UQSHL(NAME, T, N, BITS)                                     \
+    AOT_INLINE V128 NAME(V128 a, V128 b, uint32_t* qc) {                  \
+        T x[N], y[N];                                                     \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        V_FROM(b, y);                                                     \
+        for (i = 0; i < N; ++i) {                                         \
+            const int s = (int8_t)(y[i] & 0xFF);                          \
+            if (x[i] == 0 || s <= -BITS) {                                \
+                x[i] = 0;                                                 \
+            } else if (s < 0) {                                           \
+                x[i] = (T)(x[i] >> -s);                                   \
+            } else if (s >= BITS) {                                       \
+                x[i] = (T)~(T)0;                                          \
+                *qc = 1;                                                  \
+            } else {                                                      \
+                const T sh = (T)(x[i] << s);                              \
+                if ((T)(sh >> s) != x[i]) { x[i] = (T)~(T)0; *qc = 1; }   \
+                else x[i] = sh;                                           \
+            }                                                             \
+        }                                                                 \
+        return V_TO(x);                                                   \
+    }
+AOT_V_UQSHL(VUQSHL8, uint8_t, 16, 8)
+AOT_V_UQSHL(VUQSHL16, uint16_t, 8, 16)
+AOT_V_UQSHL(VUQSHL32, uint32_t, 4, 32)
+AOT_V_UQSHL(VUQSHL64, uint64_t, 2, 64)
+
+/* VQSHL.S by register (Dynarmic's VectorSignedSaturatedShiftLeft); saturation sets QC. */
+#define AOT_V_SQSHL(NAME, T, U, N, BITS, TMIN, TMAX)                      \
+    AOT_INLINE V128 NAME(V128 a, V128 b, uint32_t* qc) {                  \
+        T x[N], y[N];                                                     \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        V_FROM(b, y);                                                     \
+        for (i = 0; i < N; ++i) {                                         \
+            int s = (int8_t)((U)y[i] & 0xFF);                             \
+            if (s < -(BITS - 1)) s = -(BITS - 1);                         \
+            if (x[i] == 0) {                                              \
+                x[i] = 0;                                                 \
+            } else if (s < 0) {                                           \
+                x[i] = (T)(x[i] >> -s);                                   \
+            } else if (s > BITS - 1) {                                    \
+                x[i] = x[i] < 0 ? (T)(TMIN) : (T)(TMAX);                  \
+                *qc = 1;                                                  \
+            } else {                                                      \
+                const T sh = (T)((U)x[i] << s);                           \
+                if ((T)(sh >> s) != x[i]) {                               \
+                    x[i] = x[i] < 0 ? (T)(TMIN) : (T)(TMAX);              \
+                    *qc = 1;                                              \
+                } else {                                                  \
+                    x[i] = sh;                                            \
+                }                                                         \
+            }                                                             \
+        }                                                                 \
+        return V_TO(x);                                                   \
+    }
+AOT_V_SQSHL(VSQSHL8, int8_t, uint8_t, 16, 8, -128, 127)
+AOT_V_SQSHL(VSQSHL16, int16_t, uint16_t, 8, 16, -32768, 32767)
+AOT_V_SQSHL(VSQSHL32, int32_t, uint32_t, 4, 32, -2147483647 - 1, 2147483647)
+AOT_V_SQSHL(VSQSHL64, int64_t, uint64_t, 2, 64, -9223372036854775807ll - 1, 9223372036854775807ll)
+
+/* VQSHLU by immediate (Dynarmic's VectorSignedSaturatedShiftLeftUnsigned): signed lanes in,
+ * unsigned out; negative lanes give 0 and set QC, overflow gives the unsigned maximum. */
+#define AOT_V_SQSHLU(NAME, T, U, N)                                       \
+    AOT_INLINE V128 NAME(V128 a, uint8_t s, uint32_t* qc) {               \
+        T x[N];                                                           \
+        U r[N];                                                           \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        for (i = 0; i < N; ++i) {                                         \
+            if (x[i] == 0) {                                              \
+                r[i] = 0;                                                 \
+            } else if (x[i] < 0) {                                        \
+                r[i] = 0;                                                 \
+                *qc = 1;                                                  \
+            } else {                                                      \
+                const U sh = (U)((U)x[i] << s);                           \
+                if ((U)(sh >> s) != (U)x[i]) { r[i] = (U)~(U)0; *qc = 1; } \
+                else r[i] = sh;                                           \
+            }                                                             \
+        }                                                                 \
+        return V_TO(r);                                                   \
+    }
+AOT_V_SQSHLU(VSQSHLU8, int8_t, uint8_t, 16)
+AOT_V_SQSHLU(VSQSHLU16, int16_t, uint16_t, 8)
+AOT_V_SQSHLU(VSQSHLU32, int32_t, uint32_t, 4)
+AOT_V_SQSHLU(VSQSHLU64, int64_t, uint64_t, 2)
+
+/* VQDMULH / VQRDMULH: high half of 2*a*b (rounded for VQRDMULH); only MIN*MIN saturates. */
+#define AOT_V_SQDMULH(NAME, T, N, BITS, TMIN, TMAX, ROUND)                \
+    AOT_INLINE V128 NAME(V128 a, V128 b, uint32_t* qc) {                  \
+        T x[N], y[N];                                                     \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        V_FROM(b, y);                                                     \
+        for (i = 0; i < N; ++i) {                                         \
+            if (x[i] == (T)(TMIN) && y[i] == (T)(TMIN)) {                 \
+                x[i] = (T)(TMAX);                                         \
+                *qc = 1;                                                  \
+            } else {                                                      \
+                const int64_t p = (int64_t)x[i] * (int64_t)y[i] * 2 +     \
+                                  (ROUND ? ((int64_t)1 << (BITS - 1)) : 0); \
+                x[i] = (T)(p >> BITS);                                    \
+            }                                                             \
+        }                                                                 \
+        return V_TO(x);                                                   \
+    }
+AOT_V_SQDMULH(VSQDMULH16, int16_t, 8, 16, -32768, 32767, 0)
+AOT_V_SQDMULH(VSQRDMULH16, int16_t, 8, 16, -32768, 32767, 1)
+AOT_V_SQDMULH(VSQDMULH32, int32_t, 4, 32, -2147483647 - 1, 2147483647, 0)
+AOT_V_SQDMULH(VSQRDMULH32, int32_t, 4, 32, -2147483647 - 1, 2147483647, 1)
+
+/* Pairwise add of the lower 64 bits of a then b; upper half zero. */
+AOT_INLINE V128 VPADDLO16(V128 a, V128 b) {
+    uint16_t x[8], y[8], r[8];
+    V_FROM(a, x);
+    V_FROM(b, y);
+    memset(r, 0, sizeof(r));
+    r[0] = (uint16_t)(x[0] + x[1]);
+    r[1] = (uint16_t)(x[2] + x[3]);
+    r[2] = (uint16_t)(y[0] + y[1]);
+    r[3] = (uint16_t)(y[2] + y[3]);
+    return V_TO(r);
+}
+AOT_INLINE V128 VPADDLO32(V128 a, V128 b) {
+    const uint32_t s0 = (uint32_t)a.lo + (uint32_t)(a.lo >> 32);
+    const uint32_t s1 = (uint32_t)b.lo + (uint32_t)(b.lo >> 32);
+    return VMAKE(((uint64_t)s1 << 32) | s0, 0);
+}
+
+/* VREV16/32/64: reverse the order of elements within each group. */
+#define AOT_V_REV(NAME, T, N, GROUP)                                      \
+    AOT_INLINE V128 NAME(V128 a) {                                        \
+        T x[N], r[N];                                                     \
+        int i;                                                            \
+        V_FROM(a, x);                                                     \
+        for (i = 0; i < N; ++i) r[i] = x[(i / GROUP) * GROUP + (GROUP - 1 - i % GROUP)]; \
+        return V_TO(r);                                                   \
+    }
+AOT_V_REV(VREVHALF8, uint8_t, 16, 2)
+AOT_V_REV(VREVWORD8, uint8_t, 16, 4)
+AOT_V_REV(VREVWORD16, uint16_t, 8, 2)
+AOT_V_REV(VREVLONG8, uint8_t, 16, 8)
+AOT_V_REV(VREVLONG16, uint16_t, 8, 4)
+
+/* VTBL/VTBX: bytes of idx index the n doublewords t0..t3 as one table; out-of-range indices keep
+ * the byte of def (zero for VTBL, the destination for VTBX). */
+AOT_INLINE uint64_t VTBL64(uint64_t def, uint64_t idx, int n, uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3) {
+    uint8_t tbl[32], d[8], ix[8];
+    int i;
+    memcpy(tbl, &t0, 8);
+    memcpy(tbl + 8, &t1, 8);
+    memcpy(tbl + 16, &t2, 8);
+    memcpy(tbl + 24, &t3, 8);
+    memcpy(d, &def, 8);
+    memcpy(ix, &idx, 8);
+    for (i = 0; i < 8; ++i) {
+        if (ix[i] < 8 * n) d[i] = tbl[ix[i]];
+    }
+    memcpy(&def, d, 8);
+    return def;
+}
+
+/* VCGT.F32 (standard FPSCR: inputs flushed to zero): all ones where a > b; NaN compares false. */
+AOT_INLINE V128 FVGT32(V128 a, V128 b, int fz) {
+    uint32_t x[4], y[4];
+    int i;
+    V_FROM(a, x);
+    V_FROM(b, y);
+    for (i = 0; i < 4; ++i) {
+        const uint32_t p = fz ? FTZ32(x[i]) : x[i], q = fz ? FTZ32(y[i]) : y[i];
+        x[i] = F32(p) > F32(q) ? 0xFFFFFFFFu : 0;
+    }
+    return V_TO(x);
+}
+
+/* VMAXNM.F32 as Dynarmic's x64 emitter computes it: a is kept when it is a signalling NaN or b
+ * is a quiet NaN; otherwise the larger (a quiet NaN in a loses to b), +0 over -0. A NaN result is
+ * the default NaN when dn is set. */
+AOT_INLINE uint32_t aot_maxnum32(uint32_t a, uint32_t b, int fz, int dn) {
+    const int a_snan = ISNAN32(a) && !(a & 0x00400000u);
+    const int b_qnan = ISNAN32(b) && (b & 0x00400000u);
+    uint32_t r;
+    if (fz) { a = FTZ32(a); b = FTZ32(b); }
+    if (a_snan || b_qnan) r = a;
+    else if (ISNAN32(a) || ISNAN32(b)) r = b;  /* SSE maxps: the second operand when unordered */
+    else if (F32(a) == F32(b)) r = a & b;
+    else r = F32(a) > F32(b) ? a : b;
+    if (ISNAN32(r)) r = dn ? AOT_NAN32 : (r | 0x00400000u);
+    return r;
+}
+AOT_INLINE V128 FVMAXNUM32(V128 a, V128 b, int fz, int dn) {
+    uint32_t x[4], y[4];
+    int i;
+    V_FROM(a, x);
+    V_FROM(b, y);
+    for (i = 0; i < 4; ++i) x[i] = aot_maxnum32(x[i], y[i], fz, dn);
+    return V_TO(x);
+}
+
+/* VRECPS.F32 with the standard FPSCR, as Dynarmic's FPRecipStepFused: 2 - a*b fused, inputs and
+ * result flushed to zero, NaN in gives the default NaN, infinity times zero gives 2.0. */
+AOT_INLINE uint32_t aot_recps32(uint32_t a, uint32_t b) {
+    float r;
+    uint32_t u;
+    a = FTZ32(a);
+    b = FTZ32(b);
+    if (ISNAN32(a) || ISNAN32(b)) return AOT_NAN32;
+    if (((a & 0x7FFFFFFFu) == 0x7F800000u && (b & 0x7FFFFFFFu) == 0) ||
+        ((a & 0x7FFFFFFFu) == 0 && (b & 0x7FFFFFFFu) == 0x7F800000u)) {
+        return 0x40000000u;
+    }
+    r = fmaf(-F32(a), F32(b), 2.0f);
+    u = U32F(r);
+    if ((u & 0x7FFFFFFFu) == 0) return 0;  /* exact zero is +0 when rounding to nearest */
+    return FTZ32(u);
+}
+AOT_INLINE V128 FVRECPS32(V128 a, V128 b) {
+    uint32_t x[4], y[4];
+    int i;
+    V_FROM(a, x);
+    V_FROM(b, y);
+    for (i = 0; i < 4; ++i) x[i] = aot_recps32(x[i], y[i]);
+    return V_TO(x);
+}
+
 /* The same operations on float/double values, so chains of floating-point operations stay in
  * floating-point registers (the generator uses these when an operand comes from another one). */
 #define AOT_FPT_BINOP(NAME, OP)                                                               \

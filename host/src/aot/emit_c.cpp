@@ -408,6 +408,29 @@ private:
             case Opcode::PackedAddS16: return packed_ge(inst, "PADDS16", A(0), A(1));
             case Opcode::PackedSubS16: return packed_ge(inst, "PSUBS16", A(0), A(1));
 
+            // VTBL/VTBX: the table is not a value of its own; the lookup reads its operands.
+            case Opcode::VectorTable:
+                if (inst.UseCount() != 1) throw Unsupported{"VectorTable used more than once"};
+                return;
+            case Opcode::VectorTableLookup64: {
+                if (inst.GetArg(1).IsImmediate() || inst.GetArg(1).GetInst()->GetOpcode() != Opcode::VectorTable) {
+                    throw Unsupported{"VectorTableLookup64 without a VectorTable"};
+                }
+                const IR::Inst& table = *inst.GetArg(1).GetInst();
+                const size_t table_pos = index_.at(&table);
+                std::string parts;
+                int n = 0;
+                for (size_t k = 0; k < 4; ++k) {
+                    if (table.GetArg(k).IsEmpty()) {
+                        parts += ", 0ull";
+                    } else {
+                        parts += ", " + arg(table, table_pos, k);
+                        n = static_cast<int>(k) + 1;
+                    }
+                }
+                return def(inst, "VTBL64(" + A(0) + ", " + A(2) + ", " + std::to_string(n) + parts + ")");
+            }
+
             default: break;
         }
         if (fp_width(op)) return emit_fp_typed(inst, pos);
@@ -713,6 +736,40 @@ private:
             // Only the A32 forms (standard FPSCR) are implemented; A64 ones follow the FPCR.
             case Opcode::FPVectorRecipEstimate32: require_standard_fpscr(inst, 1); return "FVRECPE32(" + A(0) + ")";
             case Opcode::FPVectorRSqrtEstimate32: require_standard_fpscr(inst, 1); return "FVRSQRTE32(" + A(0) + ")";
+            case Opcode::FPVectorRecipStepFused32: require_standard_fpscr(inst, 2); return "FVRECPS32(" + A(0) + ", " + A(1) + ")";
+            case Opcode::FPVectorGreater32: return "FVGT32(" + A(0) + ", " + A(1) + vfz(inst, 2) + ")";
+            case Opcode::FPVectorMaxNumeric32: return "FVMAXNUM32(" + A(0) + ", " + A(1) + vflags(inst, 2) + ")";
+            case Opcode::VectorRoundingShiftLeftS8: return "VRSHLS8(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftS16: return "VRSHLS16(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftS32: return "VRSHLS32(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftS64: return "VRSHLS64(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftU8: return "VRSHLU8(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftU16: return "VRSHLU16(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftU32: return "VRSHLU32(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorRoundingShiftLeftU64: return "VRSHLU64(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorUnsignedSaturatedShiftLeft8: return "VUQSHL8(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorUnsignedSaturatedShiftLeft16: return "VUQSHL16(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorUnsignedSaturatedShiftLeft32: return "VUQSHL32(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorUnsignedSaturatedShiftLeft64: return "VUQSHL64(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeft8: return "VSQSHL8(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeft16: return "VSQSHL16(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeft32: return "VSQSHL32(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeft64: return "VSQSHL64(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeftUnsigned8: return "VSQSHLU8(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeftUnsigned16: return "VSQSHLU16(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeftUnsigned32: return "VSQSHLU32(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedShiftLeftUnsigned64: return "VSQSHLU64(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedDoublingMultiplyHigh16: return "VSQDMULH16(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedDoublingMultiplyHigh32: return "VSQDMULH32(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding16: return "VSQRDMULH16(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorSignedSaturatedDoublingMultiplyHighRounding32: return "VSQRDMULH32(" + A(0) + ", " + A(1) + ", &c->fpsr_qc)";
+            case Opcode::VectorPairedAddLower16: return "VPADDLO16(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorPairedAddLower32: return "VPADDLO32(" + A(0) + ", " + A(1) + ")";
+            case Opcode::VectorReverseElementsInHalfGroups8: return "VREVHALF8(" + A(0) + ")";
+            case Opcode::VectorReverseElementsInWordGroups8: return "VREVWORD8(" + A(0) + ")";
+            case Opcode::VectorReverseElementsInWordGroups16: return "VREVWORD16(" + A(0) + ")";
+            case Opcode::VectorReverseElementsInLongGroups8: return "VREVLONG8(" + A(0) + ")";
+            case Opcode::VectorReverseElementsInLongGroups16: return "VREVLONG16(" + A(0) + ")";
             case Opcode::VectorEqual16: return "VEQ16(" + A(0) + ", " + A(1) + ")";
             case Opcode::VectorEqual32: return "VEQ32(" + A(0) + ", " + A(1) + ")";
             case Opcode::VectorEqual64: return "VEQ64(" + A(0) + ", " + A(1) + ")";
